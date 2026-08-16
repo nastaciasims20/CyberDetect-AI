@@ -1,27 +1,179 @@
+import os
+import re
+import shutil
 import subprocess
+
+# Prefer requests when available.
+# Streamlit Cloud supports requests, but the fallback keeps
+# the application usable in environments where it isn't installed.
+try:
+    import requests  # type: ignore
+except ImportError:
+    requests = None
+
+
+def analyze_text_with_gemini(prompt):
+    """
+    Uses GEMINI_API_KEY from Streamlit Secrets (if streamlit is available),
+    otherwise falls back to GOOGLE_API_KEY environment variable.
+    """
+    if not isinstance(prompt, str):
+        return "AI analysis is unavailable because the input is not text."
+
+    api_key = ""
+    try:
+        import streamlit as st  # type: ignore
+        api_key = st.secrets.get("GEMINI_API_KEY", "")
+    except Exception:
+        # streamlit not available or no secret configured
+        pass
+
+    # Fall back to local environment variable.
+    if not api_key:
+        api_key = os.getenv("GOOGLE_API_KEY", "")
+
+    if not api_key:
+        return (
+            "AI analysis is unavailable because the "
+            "Gemini API key has not been configured."
+        )
+
+    if requests is None:
+        return (
+            "AI analysis is unavailable because the "
+            "requests package is not installed."
+        )
+
+    url = (
+        "https://generativelanguage.googleapis.com/"
+        "v1beta/models/gemini-2.5-flash:generateContent"
+    )
+
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": prompt}
+                ]
+            }
+        ]
+    }
+
+    try:
+        response = requests.post(
+            url,
+            params={"key": api_key},
+            json=payload,
+            timeout=60,
+        )
+
+        if response.status_code != 200:
+            try:
+                error_data = response.json()
+                error_message = (
+                    error_data.get("error", {}).get("message", "")
+                )
+            except Exception:
+                error_message = ""
+
+            if error_message:
+                return (
+                    "AI analysis could not be completed: "
+                    f"{error_message}"
+                )
+
+            return (
+                "AI analysis could not be completed. "
+                f"Gemini returned HTTP {response.status_code}."
+            )
+
+        data = response.json()
+        candidates = data.get("candidates", [])
+
+        if not candidates:
+            return (
+                "AI analysis could not be completed "
+                "because Gemini returned no candidates."
+            )
+
+        content = candidates[0].get("content", {})
+        parts = content.get("parts", [])
+
+        if not parts:
+            return (
+                "AI analysis could not be completed "
+                "because Gemini returned no content."
+            )
+
+        text = parts[0].get("text", "")
+
+        if not text:
+            return (
+                "AI analysis could not be completed "
+                "because Gemini returned an empty response."
+            )
+
+        return text
+
+    except requests.exceptions.Timeout:
+        return "AI analysis timed out. Please try again."
+
+    except requests.exceptions.RequestException as error:
+        return (
+            "AI analysis could not be completed: "
+            f"{error}"
+        )
+
+    except (ValueError, KeyError, TypeError, IndexError) as error:
+        return (
+            "AI analysis returned an unexpected response: "
+            f"{error}"
+        )
+
+    except Exception as error:
+        return (
+            "AI analysis could not be completed: "
+            f"{error}"
+        )
 
 
 def ask_local_ai(prompt):
     """
-    Send a prompt to the locally running Qwen AI model
-    through Ollama and return the AI response.
+    Try a local AI executable if one is installed.
+    If not, fall back to Gemini or return a safe error message.
     """
+    if not isinstance(prompt, str):
+        return "AI analysis is unavailable because the input is not text."
 
-    result = subprocess.run(
-        [
-            "/usr/local/bin/ollama",
-            "run",
-            "qwen2.5:7b",
-            prompt
-        ],
-        capture_output=True,
-        text=True
-    )
+    prompt = prompt.strip()
+    if not prompt:
+        return "AI analysis is unavailable because the input is empty."
 
-    if result.returncode != 0:
-        return "AI analysis could not be completed."
+    # Prefer Ollama when installed locally.
+    ollama_path = shutil.which("ollama")
+    if ollama_path:
+        try:
+            result = subprocess.run(
+                ["ollama", "run", "llama3.2", prompt],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout.strip()
+            if result.stderr.strip():
+                return (
+                    "Local AI could not complete the request: "
+                    f"{result.stderr.strip()}"
+                )
+        except subprocess.TimeoutExpired:
+            return "Local AI timed out while analyzing the content."
+        except FileNotFoundError:
+            pass
 
-    return result.stdout.strip()
+    # Fallback to Gemini if no local runtime is available or it fails.
+    return analyze_text_with_gemini(prompt)
 
 
 def cyberdetect_ai(user_input, analysis_type="auto"):
@@ -49,8 +201,6 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
             - analysis_type
     """
 
-    import re
-
     # ---------------------------------------------------------
     # 1. VALIDATE INPUT
     # ---------------------------------------------------------
@@ -70,7 +220,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
             "indicators": [],
             "explanation": "No content was provided for analysis.",
             "recommended_action": "Enter content and try again.",
-            "analysis_type": analysis_type
+            "analysis_type": analysis_type,
         }
 
     # ---------------------------------------------------------
@@ -99,7 +249,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "update your payment",
         "payment failed",
         "unusual activity",
-        "suspicious activity"
+        "suspicious activity",
     ]
 
     credential_patterns = [
@@ -111,7 +261,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "verification code",
         "one-time password",
         "otp",
-        "pin"
+        "pin",
     ]
 
     urgency_patterns = [
@@ -124,11 +274,10 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "last warning",
         "final warning",
         "expires today",
-        "failure to respond"
+        "failure to respond",
     ]
 
     financial_patterns = [
-        "bank account",
         "credit card",
         "debit card",
         "wire transfer",
@@ -137,7 +286,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "refund",
         "bitcoin",
         "cryptocurrency",
-        "gift card"
+        "gift card",
     ]
 
     malware_patterns = [
@@ -151,7 +300,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "download and execute",
         "payload",
         "reverse shell",
-        "keylogger"
+        "keylogger",
     ]
 
     suspicious_code_patterns = [
@@ -164,7 +313,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "requests.get",
         "requests.post",
         "urllib",
-        "powershell"
+        "powershell",
     ]
 
     brute_force_patterns = [
@@ -174,7 +323,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "multiple login attempts",
         "too many login attempts",
         "invalid password",
-        "brute force"
+        "brute force",
     ]
 
     data_exfiltration_patterns = [
@@ -184,7 +333,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "download database",
         "steal credentials",
         "send credentials",
-        "copy sensitive data"
+        "copy sensitive data",
     ]
 
     # ---------------------------------------------------------
@@ -195,11 +344,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     category_scores = {}
 
     def detect_patterns(patterns, category, points):
-        matches = []
-
-        for pattern in patterns:
-            if pattern in text:
-                matches.append(pattern)
+        matches = [pattern for pattern in patterns if pattern in text]
 
         if matches:
             category_scores[category] = (
@@ -207,120 +352,76 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
             )
 
             for match in matches:
-                indicators.append({
-                    "category": category,
-                    "indicator": match,
-                    "severity": points
-                })
+                indicators.append(
+                    {
+                        "category": category,
+                        "indicator": match,
+                        "severity": points,
+                    }
+                )
 
-    detect_patterns(
-        phishing_patterns,
-        "Phishing",
-        12
-    )
-
-    detect_patterns(
-        credential_patterns,
-        "Credential Theft",
-        15
-    )
-
-    detect_patterns(
-        urgency_patterns,
-        "Social Engineering",
-        10
-    )
-
-    detect_patterns(
-        financial_patterns,
-        "Financial Fraud",
-        12
-    )
-
-    detect_patterns(
-        malware_patterns,
-        "Malware",
-        20
-    )
-
-    detect_patterns(
-        suspicious_code_patterns,
-        "Malicious Code",
-        18
-    )
-
-    detect_patterns(
-        brute_force_patterns,
-        "Brute Force",
-        15
-    )
-
-    detect_patterns(
-        data_exfiltration_patterns,
-        "Data Exfiltration",
-        20
-    )
+    detect_patterns(phishing_patterns, "Phishing", 12)
+    detect_patterns(credential_patterns, "Credential Theft", 15)
+    detect_patterns(urgency_patterns, "Social Engineering", 10)
+    detect_patterns(financial_patterns, "Financial Fraud", 12)
+    detect_patterns(malware_patterns, "Malware", 20)
+    detect_patterns(suspicious_code_patterns, "Malicious Code", 18)
+    detect_patterns(brute_force_patterns, "Brute Force", 15)
+    detect_patterns(data_exfiltration_patterns, "Data Exfiltration", 20)
 
     # ---------------------------------------------------------
     # 5. URL ANALYSIS
     # ---------------------------------------------------------
 
-    urls = re.findall(
-        r"https?://[^\s]+",
-        user_input
-    )
+    urls = re.findall(r"https?://[^\s]+", user_input)
 
     for url in urls:
-
         url_lower = url.lower()
 
-        # HTTP instead of HTTPS
         if url_lower.startswith("http://"):
-            indicators.append({
-                "category": "Suspicious URL",
-                "indicator": "URL uses HTTP instead of HTTPS",
-                "severity": 10
-            })
-
+            indicators.append(
+                {
+                    "category": "Suspicious URL",
+                    "indicator": "URL uses HTTP instead of HTTPS",
+                    "severity": 10,
+                }
+            )
             category_scores["Suspicious URL"] = (
                 category_scores.get("Suspicious URL", 0) + 10
             )
 
-        # IP address used as domain
-        if re.search(
-            r"https?://\d{1,3}(?:\.\d{1,3}){3}",
-            url_lower
-        ):
-            indicators.append({
-                "category": "Suspicious URL",
-                "indicator": "URL uses an IP address",
-                "severity": 20
-            })
-
+        if re.search(r"https?://\d{1,3}(?:\.\d{1,3}){3}", url_lower):
+            indicators.append(
+                {
+                    "category": "Suspicious URL",
+                    "indicator": "URL uses an IP address",
+                    "severity": 20,
+                }
+            )
             category_scores["Suspicious URL"] = (
                 category_scores.get("Suspicious URL", 0) + 20
             )
 
-        # Excessively long URL
         if len(url) > 120:
-            indicators.append({
-                "category": "Suspicious URL",
-                "indicator": "Unusually long URL",
-                "severity": 10
-            })
-
+            indicators.append(
+                {
+                    "category": "Suspicious URL",
+                    "indicator": "Unusually long URL",
+                    "severity": 10,
+                }
+            )
             category_scores["Suspicious URL"] = (
                 category_scores.get("Suspicious URL", 0) + 10
             )
 
-        # @ symbol can obscure destination
         if "@" in url:
-            indicators.append({
-                "category": "Suspicious URL",
-                "indicator": "URL contains '@' character",
-                "severity": 15
-            })
-
+            indicators.append(
+                {
+                    "category": "Suspicious URL",
+                    "indicator": "URL contains '@' character",
+                    "severity": 15,
+                }
+            )
             category_scores["Suspicious URL"] = (
                 category_scores.get("Suspicious URL", 0) + 15
             )
@@ -329,12 +430,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     # 6. DETECT EMAIL CHARACTERISTICS
     # ---------------------------------------------------------
 
-    email_detected = bool(
-        re.search(
-            r"[\w\.-]+@[\w\.-]+\.\w+",
-            user_input
-        )
-    )
+    email_detected = bool(re.search(r"[\w\.-]+@[\w\.-]+\.\w+", user_input))
 
     if email_detected:
         analysis_type = "email"
@@ -355,7 +451,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
             "{",
             "};",
             "python",
-            "powershell"
+            "powershell",
         ]
     )
 
@@ -375,7 +471,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
             "warning:",
             "event id",
             "timestamp",
-            "ip address"
+            "ip address",
         ]
     )
 
@@ -387,12 +483,7 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     # ---------------------------------------------------------
 
     if category_scores:
-
-        primary_category = max(
-            category_scores,
-            key=category_scores.get
-        )
-
+        primary_category = max(category_scores, key=category_scores.get)
     else:
         primary_category = "No Obvious Threat Detected"
 
@@ -400,19 +491,13 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     # 10. CALCULATE RISK SCORE
     # ---------------------------------------------------------
 
-    risk_score = sum(
-        item["severity"]
-        for item in indicators
-    )
+    risk_score = sum(item["severity"] for item in indicators)
 
-    # Extra risk for multiple different categories
     if len(category_scores) >= 3:
         risk_score += 10
-
     if len(category_scores) >= 5:
         risk_score += 10
 
-    # Cap score at 100
     risk_score = min(risk_score, 100)
 
     # ---------------------------------------------------------
@@ -421,13 +506,10 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
 
     if risk_score >= 80:
         risk_level = "CRITICAL"
-
     elif risk_score >= 60:
         risk_level = "HIGH"
-
     elif risk_score >= 30:
         risk_level = "MEDIUM"
-
     else:
         risk_level = "LOW"
 
@@ -443,16 +525,12 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
 
     if not indicators:
         confidence = 35
-
     elif len(indicators) == 1:
         confidence = 65
-
     elif len(indicators) <= 3:
         confidence = 80
-
     elif len(indicators) <= 6:
         confidence = 90
-
     else:
         confidence = 95
 
@@ -461,23 +539,16 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     # ---------------------------------------------------------
 
     if threat_detected:
-
         explanation = (
-            f"CyberDetect identified {len(indicators)} "
-            f"potential security indicator(s). "
-            f"The primary detected threat category is "
-            f"{primary_category}. "
-            f"The content received a risk score of "
-            f"{risk_score}/100 and was classified as "
-            f"{risk_level} risk."
+            f"CyberDetect identified {len(indicators)} potential security "
+            f"indicator(s). The primary detected threat category is "
+            f"{primary_category}. The content received a risk score of "
+            f"{risk_score}/100 and was classified as {risk_level} risk."
         )
-
     else:
-
         explanation = (
-            "CyberDetect did not identify enough known "
-            "threat indicators to classify this content "
-            "as an apparent cybersecurity threat."
+            "CyberDetect did not identify enough known threat indicators to "
+            "classify this content as an apparent cybersecurity threat."
         )
 
     # ---------------------------------------------------------
@@ -485,53 +556,35 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
     # ---------------------------------------------------------
 
     if risk_level == "CRITICAL":
-
         recommended_action = (
-            "Do not interact with this content. "
-            "Do not click links, open attachments, "
-            "execute code, or provide credentials. "
-            "Report the content to your security team "
-            "and investigate the source."
+            "Do not interact with this content. Do not click links, open "
+            "attachments, execute code, or provide credentials. Report the "
+            "content to your security team and investigate the source."
         )
-
     elif risk_level == "HIGH":
-
         recommended_action = (
-            "Avoid interacting with the content. "
-            "Do not provide credentials or financial "
-            "information. Verify the source through "
-            "an independent trusted method before "
-            "taking any action."
+            "Avoid interacting with the content. Do not provide credentials or "
+            "financial information. Verify the source through an independent "
+            "trusted method before taking any action."
         )
-
     elif risk_level == "MEDIUM":
-
         recommended_action = (
-            "Proceed with caution. Verify the sender, "
-            "website, or source before clicking links, "
-            "opening files, or providing information."
+            "Proceed with caution. Verify the sender, website, or source before "
+            "clicking links, opening files, or providing information."
         )
-
     else:
-
         recommended_action = (
-            "No significant threat indicators were "
-            "detected. Continue following normal "
-            "cybersecurity best practices."
+            "No significant threat indicators were detected. Continue following "
+            "normal cybersecurity best practices."
         )
 
     # ---------------------------------------------------------
     # 16. FORMAT INDICATORS FOR THE USER
     # ---------------------------------------------------------
 
-    formatted_indicators = []
-
-    for indicator in indicators:
-
-        formatted_indicators.append(
-            f"{indicator['category']}: "
-            f"{indicator['indicator']}"
-        )
+    formatted_indicators = [
+        f"{indicator['category']}: {indicator['indicator']}" for indicator in indicators
+    ]
 
     # ---------------------------------------------------------
     # 17. RETURN COMPLETE ANALYSIS
@@ -549,22 +602,5 @@ def cyberdetect_ai(user_input, analysis_type="auto"):
         "indicator_count": len(indicators),
         "category_scores": category_scores,
         "explanation": explanation,
-        "recommended_action": recommended_action
+        "recommended_action": recommended_action,
     }
-
-
-result = cyberdetect_ai(
-    "URGENT! Your account has been suspended. "
-    "Click here immediately to verify your password: "
-    "http://example.com/login"
-)
-
-print(result)
-ai_response = ask_local_ai(
-    "Analyze this cybersecurity message briefly: "
-    "URGENT! Your account has been suspended. "
-    "Click here to verify your password."
-)
-
-print("\nAI RESPONSE:")
-print(ai_response)
